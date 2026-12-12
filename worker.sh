@@ -245,7 +245,7 @@ start_slot() {  # start_slot ID TYPE KEEP VALUE ARGS
         }
         trap on_slot_term INT TERM HUP
         trap - EXIT
-        ( while kill -0 "$$" 2>/dev/null; do sleep 2; done; kill -TERM "$local_me" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+        ( while kill -0 "$$" 2>/dev/null; do sleep 2; done; kill -TERM "$local_me" 2>/dev/null ) </dev/null >/dev/null 2>&1 9>&- &
         WATCH=$!
         (
             sleep "$JOB_TIMEOUT"
@@ -253,14 +253,14 @@ start_slot() {  # start_slot ID TYPE KEEP VALUE ARGS
             kill -TERM "$local_me" 2>/dev/null || true
             sleep 3
             kill -KILL "$local_me" 2>/dev/null || true
-        ) </dev/null >/dev/null 2>&1 &
+        ) </dev/null >/dev/null 2>&1 9>&- &
         TIMER=$!
         if (( WORKERS > 1 )); then
             slot_body "$@" > "$outf" 2>&1; cat "$outf"; rm -f "$outf"
         else
             slot_body "$@"
         fi
-        kill "$TIMER" "$WATCH" 2>/dev/null || true
+        pkill -P "$TIMER,$WATCH" 2>/dev/null; kill "$TIMER" "$WATCH" 2>/dev/null || true
         rm -f "$tmo_f"
     ) &
     SLOT[$!]="$1"

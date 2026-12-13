@@ -20,8 +20,11 @@ QMI_NAS_SET_SSP = 0x0033
 QMI_NAS_GET_SSP = 0x0034
 QMI_NAS_BIND_SUB = 0x0035
 QMI_NAS_GET_CELL_INFO = 0x0043
+QMI_NAS_INITIATE_ATTACH = 0x0052
 
 FDD_CANDIDATES = [1, 3, 5, 8, 28]
+MASK_WCDMA_ONLY = 900      # UMTS|HSDPA|HSUPA|HSPA
+MASK_LTE_CA = 266240       # LTE|LTE_CA
 
 BAND_INFO = {
     1:  ("FDD", "2100 MHz"),
@@ -40,13 +43,21 @@ def run(cmd):
     except subprocess.CalledProcessError as e:
         return e.output.strip()
 
-def apply_and_reattach(client, target_pid, bands, mode_mask=0x0010):
-    # 1. Temporarily set QMI mode to GSM/UMTS (0x000C) to drop active LTE B40 RRC session without LPM
-    client.set_temp_ssp(target_pid, bands, mode_mask=0x000C)
+def apply_and_reattach(client, target_pid, target_sub_id, bands, mode_mask=0x0010):
+    # 1. Drop active data bearer + force EMM/RRC detach on target SIM only (non-LPM)
+    run("svc data disable")
+    client.initiate_attach(target_pid, 0x02)  # 0x02 = DETACH
+    run(f"cmd phone set-allowed-network-types-for-users -s {target_sub_id} -r 0 {MASK_WCDMA_ONLY}")
     time.sleep(1.5)
 
-    # 2. Switch back to LTE (0x0010) with target band mask so modem camps strictly on locked band(s)
+    # 2. Write Temporary (0x00) QMI RAM band lock while detached
     status, err = client.set_temp_ssp(target_pid, bands, mode_mask=mode_mask)
+    time.sleep(0.3)
+
+    # 3. Re-enable LTE + initiate fresh EMM attach on locked band(s)
+    run(f"cmd phone set-allowed-network-types-for-users -s {target_sub_id} -r 0 {MASK_LTE_CA}")
+    client.initiate_attach(target_pid, 0x01)  # 0x01 = ATTACH
+    run("svc data enable")
     time.sleep(3.0)
     return status, err
 
@@ -196,6 +207,14 @@ class QmiNasClient:
         tlv = struct.pack("<BHB", 0x01, 1, sub_index)
         return self.request(QMI_NAS_BIND_SUB, tlv)
 
+    def initiate_attach(self, sub_index, action):
+        try:
+            self.bind_sub(sub_index)
+            tlv = struct.pack("<BHB", 0x01, 1, action)
+            return self.request(QMI_NAS_INITIATE_ATTACH, tlv)
+        except Exception:
+            return {}
+
     def get_ssp(self, sub_index):
         self.bind_sub(sub_index)
         tlvs = self.request(QMI_NAS_GET_SSP)
@@ -332,7 +351,7 @@ def scan_telephony(qmi_client=None, quiet=False):
             if band and pci is not None:
                 seen_keys.add((band, pci))
 
-        if qmi_client:
+        if qmi_client and pid == 0:
             for mc in qmi_client.get_modem_cells(pid):
                 if (mc["band"], mc["pci"]) not in seen_keys:
                     mc["score"] = score_cell(mc)
@@ -413,7 +432,7 @@ def apply_lock(client, sim_num=None, custom_bands=None):
 
         if len(cur_bands) == 1 or active_band == 40 or active_band is None:
             print("=== SCANNING LOCAL FDD CANDIDATES ===")
-            apply_and_reattach(client, target_pid, FDD_CANDIDATES, mode_mask=0x0010)
+            apply_and_reattach(client, target_pid, target_sub_id, FDD_CANDIDATES, mode_mask=0x0010)
             recs = scan_telephony(client, quiet=False)
         else:
             recs = scan_telephony(client, quiet=False)
@@ -422,7 +441,7 @@ def apply_lock(client, sim_num=None, custom_bands=None):
         bands = [fdd_cells[0]["band"]] if fdd_cells else [1]
 
     print(f"=== APPLYING TEMPORARY RAM BAND LOCK (SIM {target_pid + 1} [SubId={target_sub_id}] -> Band {bands}) ===")
-    status, err = apply_and_reattach(client, target_pid, bands, mode_mask=0x0010)
+    status, err = apply_and_reattach(client, target_pid, target_sub_id, bands, mode_mask=0x0010)
     print(f"  - QMI NAS Set SSP Response : status={status}, error={err} ({'SUCCESS' if status == 0 else 'REJECTED'})")
 
     if status == 0:
@@ -438,16 +457,25 @@ def reset_qmi_lock(client):
         with open(BACKUP_FILE) as f:
             backup = json.load(f)
 
+    recs = scan_telephony(client, quiet=True)
     for sim_idx in (0, 1):
         saved = backup.get(str(sim_idx), {})
         orig_mode = saved.get("mode_mask", 0x0010)
         orig_bands = decode_band_mask(saved["lte_mask"]) if "lte_mask" in saved else None
-        status, err = apply_and_reattach(client, sim_idx, orig_bands, mode_mask=orig_mode)
+        sid = recs.get(sim_idx, {}).get("sub_id", sim_idx + 1)
+
+        run(f"cmd phone set-allowed-network-types-for-users -s {sid} -r 0 reset")
+        client.initiate_attach(sim_idx, 0x02)
+        status, err = client.set_temp_ssp(sim_idx, orig_bands, mode_mask=orig_mode)
+        client.initiate_attach(sim_idx, 0x01)
+        time.sleep(0.2)
         print(f"  - SIM {sim_idx + 1}: status={status}, error={err}")
 
     if os.path.exists(BACKUP_FILE):
         os.remove(BACKUP_FILE)
-    print("  - All bands restored to default.\n")
+
+    run("svc data enable")
+    print("  - All bands and network types restored to default.\n")
 
 if __name__ == "__main__":
     if os.geteuid() != 0:

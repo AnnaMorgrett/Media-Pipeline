@@ -40,15 +40,12 @@ def run(cmd):
     except subprocess.CalledProcessError as e:
         return e.output.strip()
 
-def refresh_reselection(sub_id):
-    # Non-LPM refresh so QMI Temporary (0x00) RAM locks stay intact
-    run("svc data disable")
-    run(f"cmd phone set-allowed-network-types-for-users -s {sub_id} 20480")
-    time.sleep(1.0)
-    run(f"cmd phone set-allowed-network-types-for-users -s {sub_id} 4096")
-    time.sleep(1.5)
-    run("svc data enable")
+def reattach_modem():
+    # Forces full RRC/EMM detach & re-attach so modem immediately drops B40 and camps on locked band(s)
+    run("cmd connectivity airplane-mode enable")
     time.sleep(2.0)
+    run("cmd connectivity airplane-mode disable")
+    time.sleep(4.0)
 
 def earfcn_to_band(earfcn):
     if earfcn is None: return None
@@ -295,8 +292,8 @@ def scan_telephony(qmi_client=None, quiet=False):
         if not m_pid:
             continue
         pid = int(m_pid.group(1))
-        sub_matches = re.findall(r'notifyServiceStateForSubscriber: subId=(\d+)', sec)
-        sub_id = int(sub_matches[-1]) if sub_matches else (pid + 1)
+        m_sub = re.search(r'mSubId\s*=\s*(\d+)', sec)
+        sub_id = int(m_sub.group(1)) if m_sub else (pid + 1)
         m_op = re.search(r'mAlphaLong=([^\s,}]+)', sec)
         op_name = m_op.group(1) if m_op else "Unknown"
         m_man = re.search(r'mIsManualSelection=(true|false)', sec)
@@ -402,7 +399,6 @@ def apply_lock(client, sim_num=None, custom_bands=None):
             if info["sub_id"] == data_sub:
                 target_pid = pid
                 break
-    target_sub_id = recs.get(target_pid, {}).get("sub_id", data_sub)
 
     if custom_bands:
         bands = custom_bands
@@ -414,7 +410,7 @@ def apply_lock(client, sim_num=None, custom_bands=None):
         if len(cur_bands) == 1 or active_band == 40 or active_band is None:
             print("=== SCANNING LOCAL FDD CANDIDATES ===")
             client.set_temp_ssp(target_pid, FDD_CANDIDATES, mode_mask=0x0010)
-            refresh_reselection(target_sub_id)
+            reattach_modem()
             recs = scan_telephony(client, quiet=False)
         else:
             recs = scan_telephony(client, quiet=False)
@@ -426,8 +422,8 @@ def apply_lock(client, sim_num=None, custom_bands=None):
     status, err = client.set_temp_ssp(target_pid, bands, mode_mask=0x0010)
     time.sleep(0.3)
     print(f"  - QMI NAS Set SSP Response : status={status}, error={err} ({'SUCCESS' if status == 0 else 'REJECTED'})")
-    print("  - Refreshing cellular registration (non-LPM)...")
-    refresh_reselection(target_sub_id)
+    print("  - Forcing cellular re-attach (Airplane Mode 2s)...")
+    reattach_modem()
 
     if status == 0:
         verify = client.get_ssp(target_pid)
@@ -453,11 +449,9 @@ def reset_qmi_lock(client):
     if os.path.exists(BACKUP_FILE):
         os.remove(BACKUP_FILE)
 
-    recs = scan_telephony(client, quiet=True)
-    sub_ids = {info["sub_id"] for info in recs.values()} | {1, 2}
-    for sid in sub_ids:
+    for sid in (1, 2):
         run(f"cmd phone set-allowed-network-types-for-users -s {sid} reset")
-    run("svc data disable && sleep 1 && svc data enable")
+    reattach_modem()
     print("  - All bands and network types restored to default.\n")
 
 if __name__ == "__main__":

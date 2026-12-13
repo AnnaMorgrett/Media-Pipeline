@@ -43,14 +43,16 @@ def run(cmd):
         return e.output.strip()
 
 def apply_and_reattach(client, target_pid, target_sub_id, bands, mode_mask=0x0010):
-    # 1. Force LTE EPS detach on target SIM only (non-LPM) via QMI CS-only domain + Android network mask
+    # 1. Tear down active data & LTE RRC session on target SIM only (non-LPM)
     run("svc data disable")
-    client.set_temp_ssp(target_pid, bands, mode_mask=mode_mask, srv_domain=0x00)
     run(f"cmd phone set-allowed-network-types-for-users -s {target_sub_id} {MASK_WCDMA_ONLY}")
     time.sleep(2.0)
 
-    # 2. Restore CS+PS domain & write Temporary (0x00) QMI RAM band lock so modem attaches on locked band(s)
-    status, err = client.set_temp_ssp(target_pid, bands, mode_mask=mode_mask, srv_domain=0x02)
+    # 2. Write Temporary (0x00) QMI RAM band lock while LTE is detached
+    status, err = client.set_temp_ssp(target_pid, bands, mode_mask=mode_mask)
+    time.sleep(0.3)
+
+    # 3. Re-enable LTE + LTE_CA so target SIM camps strictly on locked band(s)
     run(f"cmd phone set-allowed-network-types-for-users -s {target_sub_id} {MASK_LTE_CA}")
     time.sleep(1.0)
     run("svc data enable")
@@ -268,7 +270,7 @@ class QmiNasClient:
             pass
         return cells
 
-    def set_temp_ssp(self, sub_index, bands, mode_mask=0x0010, srv_domain=None):
+    def set_temp_ssp(self, sub_index, bands, mode_mask=0x0010):
         self.bind_sub(sub_index)
         band_mask = encode_band_mask(bands) if bands else 0xFFFFFFFFFFFFFFFF
         base_tlvs = (
@@ -276,8 +278,6 @@ class QmiNasClient:
             struct.pack("<BHQ", 0x15, 8, band_mask) +
             struct.pack("<BHB", 0x17, 1, 0x00)  # 0x00 = TEMPORARY (RAM only, resets on reboot)
         )
-        if srv_domain is not None:
-            base_tlvs += struct.pack("<BHB", 0x19, 1, srv_domain)
         ext_tlv = struct.pack("<BHQQQQ", 0x22, 32, band_mask, 0, 0, 0)
 
         resp = self.request(QMI_NAS_SET_SSP, base_tlvs + ext_tlv)
@@ -455,7 +455,7 @@ def reset_qmi_lock(client):
         sid = recs.get(sim_idx, {}).get("sub_id", sim_idx + 1)
 
         run(f"cmd phone set-allowed-network-types-for-users -s {sid} reset")
-        status, err = client.set_temp_ssp(sim_idx, orig_bands, mode_mask=orig_mode, srv_domain=0x02)
+        status, err = client.set_temp_ssp(sim_idx, orig_bands, mode_mask=orig_mode)
         time.sleep(0.2)
         print(f"  - SIM {sim_idx + 1}: status={status}, error={err}")
 

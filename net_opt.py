@@ -20,7 +20,6 @@ QMI_NAS_SET_SSP = 0x0033
 QMI_NAS_GET_SSP = 0x0034
 QMI_NAS_BIND_SUB = 0x0035
 QMI_NAS_GET_CELL_INFO = 0x0043
-QMI_NAS_INITIATE_ATTACH = 0x0052
 
 FDD_CANDIDATES = [1, 3, 5, 8, 28]
 MASK_WCDMA_ONLY = 900      # UMTS|HSDPA|HSUPA|HSPA
@@ -44,21 +43,18 @@ def run(cmd):
         return e.output.strip()
 
 def apply_and_reattach(client, target_pid, target_sub_id, bands, mode_mask=0x0010):
-    # 1. Drop active data bearer + force EMM/RRC detach on target SIM only (non-LPM)
+    # 1. Force LTE EPS detach on target SIM only (non-LPM) via QMI CS-only domain + Android network mask
     run("svc data disable")
-    client.initiate_attach(target_pid, 0x02)  # 0x02 = DETACH
-    run(f"cmd phone set-allowed-network-types-for-users -s {target_sub_id} -r 0 {MASK_WCDMA_ONLY}")
-    time.sleep(1.5)
+    client.set_temp_ssp(target_pid, bands, mode_mask=mode_mask, srv_domain=0x00)
+    run(f"cmd phone set-allowed-network-types-for-users -s {target_sub_id} {MASK_WCDMA_ONLY}")
+    time.sleep(2.0)
 
-    # 2. Write Temporary (0x00) QMI RAM band lock while detached
-    status, err = client.set_temp_ssp(target_pid, bands, mode_mask=mode_mask)
-    time.sleep(0.3)
-
-    # 3. Re-enable LTE + initiate fresh EMM attach on locked band(s)
-    run(f"cmd phone set-allowed-network-types-for-users -s {target_sub_id} -r 0 {MASK_LTE_CA}")
-    client.initiate_attach(target_pid, 0x01)  # 0x01 = ATTACH
+    # 2. Restore CS+PS domain & write Temporary (0x00) QMI RAM band lock so modem attaches on locked band(s)
+    status, err = client.set_temp_ssp(target_pid, bands, mode_mask=mode_mask, srv_domain=0x02)
+    run(f"cmd phone set-allowed-network-types-for-users -s {target_sub_id} {MASK_LTE_CA}")
+    time.sleep(1.0)
     run("svc data enable")
-    time.sleep(3.0)
+    time.sleep(3.5)
     return status, err
 
 def earfcn_to_band(earfcn):
@@ -207,14 +203,6 @@ class QmiNasClient:
         tlv = struct.pack("<BHB", 0x01, 1, sub_index)
         return self.request(QMI_NAS_BIND_SUB, tlv)
 
-    def initiate_attach(self, sub_index, action):
-        try:
-            self.bind_sub(sub_index)
-            tlv = struct.pack("<BHB", 0x01, 1, action)
-            return self.request(QMI_NAS_INITIATE_ATTACH, tlv)
-        except Exception:
-            return {}
-
     def get_ssp(self, sub_index):
         self.bind_sub(sub_index)
         tlvs = self.request(QMI_NAS_GET_SSP)
@@ -280,7 +268,7 @@ class QmiNasClient:
             pass
         return cells
 
-    def set_temp_ssp(self, sub_index, bands, mode_mask=0x0010):
+    def set_temp_ssp(self, sub_index, bands, mode_mask=0x0010, srv_domain=None):
         self.bind_sub(sub_index)
         band_mask = encode_band_mask(bands) if bands else 0xFFFFFFFFFFFFFFFF
         base_tlvs = (
@@ -288,6 +276,8 @@ class QmiNasClient:
             struct.pack("<BHQ", 0x15, 8, band_mask) +
             struct.pack("<BHB", 0x17, 1, 0x00)  # 0x00 = TEMPORARY (RAM only, resets on reboot)
         )
+        if srv_domain is not None:
+            base_tlvs += struct.pack("<BHB", 0x19, 1, srv_domain)
         ext_tlv = struct.pack("<BHQQQQ", 0x22, 32, band_mask, 0, 0, 0)
 
         resp = self.request(QMI_NAS_SET_SSP, base_tlvs + ext_tlv)
@@ -464,10 +454,8 @@ def reset_qmi_lock(client):
         orig_bands = decode_band_mask(saved["lte_mask"]) if "lte_mask" in saved else None
         sid = recs.get(sim_idx, {}).get("sub_id", sim_idx + 1)
 
-        run(f"cmd phone set-allowed-network-types-for-users -s {sid} -r 0 reset")
-        client.initiate_attach(sim_idx, 0x02)
-        status, err = client.set_temp_ssp(sim_idx, orig_bands, mode_mask=orig_mode)
-        client.initiate_attach(sim_idx, 0x01)
+        run(f"cmd phone set-allowed-network-types-for-users -s {sid} reset")
+        status, err = client.set_temp_ssp(sim_idx, orig_bands, mode_mask=orig_mode, srv_domain=0x02)
         time.sleep(0.2)
         print(f"  - SIM {sim_idx + 1}: status={status}, error={err}")
 

@@ -23,6 +23,10 @@ QMI_NAS_GET_CELL_INFO = 0x0043
 
 FDD_CANDIDATES = [1, 3, 5, 8, 28]
 
+# Android TelephonyManager network type bitmasks
+MASK_WCDMA_ONLY = 900      # UMTS|HSDPA|HSUPA|HSPA (forces LTE RRC detach without LPM)
+MASK_LTE_CA = 266240       # LTE|LTE_CA
+
 BAND_INFO = {
     1:  ("FDD", "2100 MHz"),
     3:  ("FDD", "1800 MHz"),
@@ -40,12 +44,22 @@ def run(cmd):
     except subprocess.CalledProcessError as e:
         return e.output.strip()
 
-def reattach_modem():
-    # Forces full RRC/EMM detach & re-attach so modem immediately drops B40 and camps on locked band(s)
-    run("cmd connectivity airplane-mode enable")
-    time.sleep(2.0)
-    run("cmd connectivity airplane-mode disable")
-    time.sleep(4.0)
+def apply_and_reattach(client, target_pid, target_sub_id, bands, mode_mask=0x0010):
+    # 1. Remove LTE bit on target SIM only (non-LPM) to tear down existing B40 RRC session
+    run("svc data disable")
+    run(f"cmd phone set-allowed-network-types-for-users -s {target_sub_id} {MASK_WCDMA_ONLY}")
+    time.sleep(1.5)
+
+    # 2. Write Temporary (0x00) QMI RAM band lock while LTE is detached
+    status, err = client.set_temp_ssp(target_pid, bands, mode_mask=mode_mask)
+    time.sleep(0.3)
+
+    # 3. Re-enable LTE + LTE_CA so target SIM attaches directly to locked band(s)
+    run(f"cmd phone set-allowed-network-types-for-users -s {target_sub_id} {MASK_LTE_CA}")
+    time.sleep(1.5)
+    run("svc data enable")
+    time.sleep(2.5)
+    return status, err
 
 def earfcn_to_band(earfcn):
     if earfcn is None: return None
@@ -399,6 +413,7 @@ def apply_lock(client, sim_num=None, custom_bands=None):
             if info["sub_id"] == data_sub:
                 target_pid = pid
                 break
+    target_sub_id = recs.get(target_pid, {}).get("sub_id", data_sub)
 
     if custom_bands:
         bands = custom_bands
@@ -409,8 +424,7 @@ def apply_lock(client, sim_num=None, custom_bands=None):
 
         if len(cur_bands) == 1 or active_band == 40 or active_band is None:
             print("=== SCANNING LOCAL FDD CANDIDATES ===")
-            client.set_temp_ssp(target_pid, FDD_CANDIDATES, mode_mask=0x0010)
-            reattach_modem()
+            apply_and_reattach(client, target_pid, target_sub_id, FDD_CANDIDATES, mode_mask=0x0010)
             recs = scan_telephony(client, quiet=False)
         else:
             recs = scan_telephony(client, quiet=False)
@@ -418,12 +432,9 @@ def apply_lock(client, sim_num=None, custom_bands=None):
         fdd_cells = [c for c in recs.get(target_pid, {}).get("cells", []) if c["band"] in FDD_CANDIDATES]
         bands = [fdd_cells[0]["band"]] if fdd_cells else [1]
 
-    print(f"=== APPLYING TEMPORARY RAM BAND LOCK (SIM {target_pid + 1} -> Band {bands}) ===")
-    status, err = client.set_temp_ssp(target_pid, bands, mode_mask=0x0010)
-    time.sleep(0.3)
+    print(f"=== APPLYING TEMPORARY RAM BAND LOCK (SIM {target_pid + 1} [SubId={target_sub_id}] -> Band {bands}) ===")
+    status, err = apply_and_reattach(client, target_pid, target_sub_id, bands, mode_mask=0x0010)
     print(f"  - QMI NAS Set SSP Response : status={status}, error={err} ({'SUCCESS' if status == 0 else 'REJECTED'})")
-    print("  - Forcing cellular re-attach (Airplane Mode 2s)...")
-    reattach_modem()
 
     if status == 0:
         verify = client.get_ssp(target_pid)
@@ -451,7 +462,7 @@ def reset_qmi_lock(client):
 
     for sid in (1, 2):
         run(f"cmd phone set-allowed-network-types-for-users -s {sid} reset")
-    reattach_modem()
+    run("cmd connectivity airplane-mode enable && sleep 2 && cmd connectivity airplane-mode disable")
     print("  - All bands and network types restored to default.\n")
 
 if __name__ == "__main__":

@@ -3,3 +3,8 @@ data/
 __pycache__/
 *.py[cod]
 *.tmp
+
+# Local browser session data / exported authentication cookies
+cookies.txt
+*cookie*.txt
+*cookie*.sqlite

@@ -2,10 +2,10 @@
 # ═══════════════════════════════════════════════════════════════════════════════
 #  @file        worker.sh
 #  @brief       Background queue worker: runs queued jobs in FIFO order, WORKERS at a time (default 2).
-#  @version     1.2.0
+#  @version     1.3.0
 #
-#  Job types:  url  -> download.sh (yt-dlp) then normalize.sh --file for each result
-#              file -> normalize.sh --file (original kept for shared local files)
+#  Job types:  url  -> download.sh (yt-dlp) then normalize.sh --file for each result (default subdir: yt-dlp)
+#              file -> normalize.sh --file (original kept for keep-policy/shared local files)
 #  Safe to start any number of times: only one worker runs; the others exit.
 #  If killed or the phone restarts, unfinished jobs resume on the next start.
 #
@@ -115,10 +115,11 @@ trap "wake_off; release_lock" EXIT
 
 run_child() { "$@" & CHILD=$!; wait "$CHILD"; local rc=$?; CHILD=""; return "$rc"; }
 
-normalize_one() {   # normalize_one PATH KEEP(0/1)
-    local f="$1" keep="$2" rf rc; local -a extra=()
+normalize_one() {   # normalize_one PATH KEEP(0/1) [OUT_SUBDIR]
+    local f="$1" keep="$2" out_sub="${3:-}" rf rc; local -a extra=()
     rf=$(mktemp "$QUEUE_DIR/.res.XXXXXX")
     [[ "$keep" == "1" ]] && extra=(--keep-original)
+    [[ -n "$out_sub" ]] && extra+=(--out-subdir "$out_sub")
     NORMALIZE_RESULT_FILE="$rf" MEDIA_SCAN_QUEUE="$SCANQ" run_child bash "$SCRIPT_DIR/normalize.sh" --file "$f" "${extra[@]}"
     rc=$?
     JOB_OUT=$(sed -n 's/^OUTPUT=//p' "$rf" | head -1)
@@ -135,14 +136,14 @@ explain() {
     esac
 }
 
-process_job() {   # process_job ID TYPE KEEP VALUE ARGS -> 0 = done, 1 = failed (message in JOB_ERR)
-    local id="$1" type="$2" keep="$3" value="$4" rawargs="${5:-}" rc p outs="" errs="" n=0
+process_job() {   # process_job ID TYPE KEEP VALUE ARGS [OUT_SUBDIR] -> 0 = done, 1 = failed (message in JOB_ERR)
+    local id="$1" type="$2" keep="$3" value="$4" rawargs="${5:-}" out_sub="${6:-}" rc p outs="" errs="" n=0
     local -a paths=() dlargs=()
     [[ -n "$rawargs" ]] && IFS=$'\x1f' read -r -a dlargs <<< "$rawargs"
     JOB_OUT=""; JOB_ERR=""
     if [[ "$type" == "file" ]]; then
         [[ -f "$value" ]] || { JOB_ERR="file not found: $value"; return 1; }
-        normalize_one "$value" "$keep"; rc=$?
+        normalize_one "$value" "$keep" "$out_sub"; rc=$?
         (( rc == 0 )) && return 0
         JOB_ERR="$(explain "$rc")"; return 1
     fi
@@ -175,6 +176,7 @@ process_job() {   # process_job ID TYPE KEEP VALUE ARGS -> 0 = done, 1 = failed 
     while IFS= read -r p; do [[ -n "$p" ]] && paths+=("$p"); done < "$resf"
     rm -f "$resf"
     (( ${#paths[@]} > 0 )) || { JOB_ERR="download reported no file"; return 1; }
+    [[ -z "$out_sub" ]] && out_sub="yt-dlp"
     for p in "${paths[@]}"; do
         [[ -f "$p" ]] || { errs+="missing: $(basename "$p"); "; continue; }
         if [[ "${p,,}" =~ \.(jpg|jpeg|png|webp|gif|bmp|avif|heic)$ ]]; then
@@ -182,7 +184,7 @@ process_job() {   # process_job ID TYPE KEEP VALUE ARGS -> 0 = done, 1 = failed 
             outs+="${p};"
             (( ++n ))
         else
-            normalize_one "$p" 0; rc=$?
+            normalize_one "$p" 0 "$out_sub"; rc=$?
             if (( rc == 0 )); then outs+="${JOB_OUT};"; (( ++n )); else errs+="$(basename "$p"): $(explain "$rc"); "; fi
         fi
     done
@@ -207,11 +209,11 @@ rm -f "$QUEUE_DIR/.stop" "$QUEUE_DIR"/.res.* 2>/dev/null
 
 QUEUE_ERR=0; CNT="$QUEUE_DIR/.cnt.$$"; : > "$CNT"
 
-slot_body() {   # slot_body ID TYPE KEEP VALUE ARGS
+slot_body() {   # slot_body ID TYPE KEEP VALUE ARGS [OUT_SUBDIR]
     local id="$1"
     printf "${C_BLUE}[job %s]${C_RESET} %s %s\n" "$id" "$2" "$4"
     log "Job $id start: $2 $4"
-    if process_job "$1" "$2" "$3" "$4" "${5:-}"; then
+    if process_job "$1" "$2" "$3" "$4" "${5:-}" "${6:-}"; then
         kill -0 "$$" 2>/dev/null || exit 143
         qctl_retry done "$id" --output "$JOB_OUT"
         echo ok >> "$CNT"; log "Job $id DONE"
@@ -223,7 +225,7 @@ slot_body() {   # slot_body ID TYPE KEEP VALUE ARGS
         printf "${C_RED}[job %s] failed: $JOB_ERR${C_RESET}\n" "$id"
     fi
 }
-start_slot() {  # start_slot ID TYPE KEEP VALUE ARGS
+start_slot() {  # start_slot ID TYPE KEEP VALUE ARGS [OUT_SUBDIR]
     local jid="$1" outf="$QUEUE_DIR/.out.$1" tmo_f="$QUEUE_DIR/.timeout.$1"
     rm -f "$tmo_f"
     (
@@ -295,8 +297,17 @@ while :; do
                 type="${rest%%$'\t'*}"; rest="${rest#*$'\t'}"
                 keep="${rest%%$'\t'*}"; rest="${rest#*$'\t'}"
                 value="${rest%%$'\t'*}"
-                if [[ "$rest" == *$'\t'* ]]; then jargs="${rest#*$'\t'}"; else jargs=""; fi
-                start_slot "$id" "$type" "$keep" "$value" "$jargs"
+                jargs=""; jsub=""
+                if [[ "$rest" == *$'\t'* ]]; then
+                    rest="${rest#*$'\t'}"
+                    if [[ "$rest" == *$'\t'* ]]; then
+                        jargs="${rest%%$'\t'*}"
+                        jsub="${rest#*$'\t'}"
+                    else
+                        jargs="$rest"
+                    fi
+                fi
+                start_slot "$id" "$type" "$keep" "$value" "$jargs" "$jsub"
                 continue
             fi
         fi

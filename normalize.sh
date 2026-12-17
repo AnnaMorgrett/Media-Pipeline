@@ -5,11 +5,11 @@
 #               output integrity verifier, and Android MediaScanner trigger.
 #  @author      Anna Morgrett (https://github.com/AnnaMorgrett/Termux)
 #  @license     MIT
-#  @version     3.0.0
+#  @version     3.1.0
 #
 #  Modes:
-#    normalize.sh                      scan input folders (original behaviour)
-#    normalize.sh --file PATH [--keep-original]
+#    normalize.sh                      scan configured folders (media_dirs.sh)
+#    normalize.sh --file PATH [--keep-original] [--out-subdir NAME]
 #                                      process ONE file (used by the queue worker)
 #                                      exit: 0 ok, 1 failed, 2 no video, 3 unsupported, 64 invalid setting
 #                                      env NORMALIZE_RESULT_FILE=path -> writes OUTPUT=<file>
@@ -42,6 +42,14 @@ if [[ -f "$_NORM_DIR/config_lib.sh" ]]; then
     source "$_NORM_DIR/config_lib.sh"
     load_config "${PIPELINE_CONFIG:-$_NORM_DIR/data/config.conf}"
 fi
+readonly OUTPUT_LAYOUT="${OUTPUT_LAYOUT:-app}"
+if [[ "$OUTPUT_LAYOUT" != "app" && "$OUTPUT_LAYOUT" != "flat" ]]; then
+    echo "[FATAL] OUTPUT_LAYOUT must be 'app' or 'flat' (got '$OUTPUT_LAYOUT')" >&2; exit 64
+fi
+if [[ -f "$_NORM_DIR/media_dirs.sh" ]]; then
+    # shellcheck source=media_dirs.sh
+    source "$_NORM_DIR/media_dirs.sh"
+fi
 
 readonly INPUT_DIRS=(
     "$SD/DCIM/TikTok"
@@ -49,7 +57,7 @@ readonly INPUT_DIRS=(
     "$SD/Download/yt-dlp"
 )
 readonly VIDEO_OUT="$SD/Movies/NormalizedVideo"
-readonly LOG="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/media_processor_log.txt"
+readonly LOG="$_NORM_DIR/media_processor_log.txt"
 
 # NORM_MODE=peak (default): percentage scale. 0% = -9.0 dB peak ... 100% = -0.1 dB peak
 #   Target_dB = -9 + 8.9 * (PEAK_PERCENT / 100). Constant gain so the audio PEAK lands exactly on it.
@@ -95,6 +103,7 @@ CURRENT_CAL=""
 CAL_BITRATE=""
 KEEP_ORIGINAL=0
 SINGLE_FILE=""
+OUT_SUBDIR=""
 REDL_OUT=""
 REDL_REASON=""
 TRANSCODE_OUT=""
@@ -106,7 +115,7 @@ FF_PID=""
 # ── Usage & Help ──────────────────────────────────────────────────────────────
 show_help() {
     cat << H_EOF
-Usage: normalize.sh [--file PATH [--keep-original]] [-h]
+Usage: normalize.sh [--file PATH [--keep-original] [--out-subdir NAME]] [-h]
 
 Audio normalization is applied to EVERY file that has audio (it cannot be skipped).
 Default mode "peak": PEAK_PERCENT (0-100) sets the target audio peak linearly:
@@ -115,14 +124,11 @@ Constant linear gain scales the audio so its peak lands on that target (no compr
 Current setting: ${PEAK_PERCENT}% = ${TARGET_PEAK_DB} dB, mode ${NORM_MODE}.
 Mode "lufs" (NORM_MODE=lufs): constant gain to ${TARGET_LUFS} LUFS, capped at ${TRUE_PEAK_CEILING} dBTP.
 Video is stream-copied when possible; re-encoded only as a verified last resort.
-The original is deleted only after the output is verified and saved.
+The original is deleted only after the output is verified and saved (unless kept).
 
-Without --file it scans:
-  - $SD/DCIM/TikTok
-  - $SD/Pictures/TikTok
-  - $SD/Download/yt-dlp
+Without --file it scans active folders from media_dirs.sh (and data/folders.conf).
 Target Directory:
-  - $VIDEO_OUT
+  - $VIDEO_OUT (layout: ${OUTPUT_LAYOUT})
 
 Supported Formats:
   MP4, MKV, WEBM, MOV, AVI, 3GP, TS, FLV, M4V
@@ -138,11 +144,13 @@ Environment Overrides:
   VERIFY_DECODE       1 = decode output audio once as a check (Default: 1)
   AUDIO_BITRATE       Audio bitrate for normalized AAC stream (Default: 192k)
   FFMPEG_LOGLEVEL     ffmpeg log level written to the log (Default: info)
+  OUTPUT_LAYOUT       app = NormalizedVideo/<App>/ (default), flat = NormalizedVideo/
   MEDIA_DIR           Custom root media directory (Default: $SD)
 
 Options:
   --file PATH         Process one file only (queue worker mode)
   --keep-original     Never delete the source file (shared local files)
+  --out-subdir NAME   Save output under NormalizedVideo/NAME/ when OUTPUT_LAYOUT=app
   -h, --help          Display this documentation.
 H_EOF
 }
@@ -153,9 +161,26 @@ while [[ $# -gt 0 ]]; do
         --file)          [[ $# -ge 2 ]] || { echo "[ERROR] --file needs a path" >&2; exit 2; }
                          SINGLE_FILE="$2"; shift 2 ;;
         --keep-original) KEEP_ORIGINAL=1; shift ;;
+        --out-subdir)    [[ $# -ge 2 ]] || { echo "[ERROR] --out-subdir needs a name" >&2; exit 2; }
+                         OUT_SUBDIR="$2"; shift 2 ;;
         *)               echo "[ERROR] Unknown option: $1" >&2; exit 2 ;;
     esac
 done
+
+if [[ -n "$OUT_SUBDIR" ]]; then
+    if ! [[ "$OUT_SUBDIR" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$OUT_SUBDIR" == "." || "$OUT_SUBDIR" == ".." ]]; then
+        echo "[FATAL] Invalid --out-subdir '$OUT_SUBDIR'" >&2; exit 64
+    fi
+fi
+
+resolve_out_dir() {
+    local subdir="$1"
+    if [[ "$OUTPUT_LAYOUT" == "app" && -n "$subdir" ]]; then
+        printf '%s/%s' "$VIDEO_OUT" "$subdir"
+    else
+        printf '%s' "$VIDEO_OUT"
+    fi
+}
 
 # ── Utilities ─────────────────────────────────────────────────────────────────
 log() {
@@ -566,13 +591,17 @@ verify_output() {
 
 # ── Process ONE file. Return: 0 ok, 1 failed, 2 no video, 3 unsupported, 4 bvc2 replaced
 process_file() {
-    local src="$1" orig_name clean_name target_path tmp_path
+    local src="$1" out_subdir="${2:-$OUT_SUBDIR}" keep_orig="${3:-$KEEP_ORIGINAL}"
+    local orig_name clean_name dest_dir target_path tmp_path rel_out
     local vstreams vcodec vtag acodec src_pk src_dur vprimary a1 attempt vmode amode out_size
     local -a ladder=()
     LAST_OUTPUT=""
     orig_name=$(basename "$src")
     clean_name=$(sanitize_name "$orig_name")
-    target_path=$(get_unique_dest "$VIDEO_OUT" "$clean_name")
+    dest_dir="$(resolve_out_dir "$out_subdir")"
+    mkdir -p "$dest_dir" || { CURRENT_TMP=""; return 1; }
+    target_path=$(get_unique_dest "$dest_dir" "$clean_name")
+    rel_out="${target_path#"$VIDEO_OUT/"}"
     tmp_path="$TMP_DIR/${clean_name%.mp4}.$$.tmp.mp4"
     CURRENT_TMP="$tmp_path"
 
@@ -593,22 +622,21 @@ process_file() {
         CURRENT_TMP=""
         if [[ -n "${NORMALIZE_PASS2:-}" ]]; then return 3; fi
         printf "  ${C_YELLOW}[bvc2] ByteVC2 video - not playable by most players.${C_RESET}\n"
-        if [[ "$KEEP_ORIGINAL" != "1" ]] && redownload_h264 "${orig_name%.*}" "$src"; then
+        if [[ "$keep_orig" != "1" ]] && redownload_h264 "${orig_name%.*}" "$src"; then
             printf "  ${C_GREEN}[✓] Replaced with verified H.264 copy; normalizing it now.${C_RESET}\n"
-            NORMALIZE_PASS2=1 process_file "$REDL_OUT"
+            NORMALIZE_PASS2=1 process_file "$REDL_OUT" "$out_subdir" "$keep_orig"
             local rc=$?
             (( rc == 0 )) && return 4
             return "$rc"
         fi
-        [[ "$KEEP_ORIGINAL" != "1" ]] && printf "  ${C_YELLOW}[!] H.264 re-download unavailable (%s); trying local bvc2 decoder.${C_RESET}\n" "${REDL_REASON:-unknown}"
+        [[ "$keep_orig" != "1" ]] && printf "  ${C_YELLOW}[!] H.264 re-download unavailable (%s); trying local bvc2 decoder.${C_RESET}\n" "${REDL_REASON:-unknown}"
         if transcode_bvc2_local "${orig_name%.*}" "$src" "$acodec"; then
             printf "  ${C_GREEN}[✓] Transcoded ByteVC2 -> H.264; normalizing audio now.${C_RESET}\n"
-            local saved_keep="$KEEP_ORIGINAL"
-            KEEP_ORIGINAL=0 NORMALIZE_PASS2=1 process_file "$TRANSCODE_OUT"
+            NORMALIZE_PASS2=1 process_file "$TRANSCODE_OUT" "$out_subdir" 0
             local rc=$?
             rm -rf "$TRANSCODE_TMPD"; TRANSCODE_TMPD=""
             if (( rc == 0 )); then
-                [[ "$saved_keep" == "1" ]] || rm -f "$src"
+                [[ "$keep_orig" == "1" ]] || rm -f "$src"
                 return 4
             fi
             return "$rc"
@@ -703,11 +731,11 @@ process_file() {
             out_size=$(wc -c < "$tmp_path" 2>/dev/null || echo 0)
             touch -r "$src" "$tmp_path" 2>/dev/null || true   # keep original date => same gallery position
             if mv -f "$tmp_path" "$target_path"; then
-                [[ "$KEEP_ORIGINAL" == "1" ]] || rm -f "$src"
+                [[ "$keep_orig" == "1" ]] || rm -f "$src"
                 queue_scan "$target_path"
                 LAST_OUTPUT="$target_path"
-                printf "  ${C_GREEN}[✓] Verified & Saved:${C_RESET} %s (%s bytes)\n" "$(basename "$target_path")" "$out_size"
-                log "  SUCCESS: $orig_name -> $(basename "$target_path") [${out_size} bytes] (video=$vmode audio=$amode)"
+                printf "  ${C_GREEN}[✓] Verified & Saved:${C_RESET} %s (%s bytes)\n" "$rel_out" "$out_size"
+                log "  SUCCESS: $orig_name -> $rel_out [${out_size} bytes] (video=$vmode audio=$amode)"
                 CURRENT_TMP=""; return 0
             fi
             log "  ERROR: could not move output into place; source preserved"
@@ -743,7 +771,10 @@ if [[ -n "$SINGLE_FILE" ]]; then
     if [[ ! -f "$SINGLE_FILE" ]]; then
         echo "[ERROR] File not found: $SINGLE_FILE" >&2; exit 1
     fi
-    process_file "$SINGLE_FILE"; rc=$?
+    if [[ -z "$OUT_SUBDIR" && "$OUTPUT_LAYOUT" == "app" ]] && declare -F media_group_for_file >/dev/null 2>&1; then
+        OUT_SUBDIR="$(media_group_for_file "$SINGLE_FILE" 2>/dev/null || true)"
+    fi
+    process_file "$SINGLE_FILE" "$OUT_SUBDIR" "$KEEP_ORIGINAL"; rc=$?
     [[ -n "$LAST_OUTPUT" ]] && printf 'OUTPUT=%s\n' "$LAST_OUTPUT"
     [[ -n "${NORMALIZE_RESULT_FILE:-}" ]] && printf 'OUTPUT=%s\n' "$LAST_OUTPUT" > "$NORMALIZE_RESULT_FILE"
     (( rc == 4 )) && rc=0
@@ -751,20 +782,30 @@ if [[ -n "$SINGLE_FILE" ]]; then
     exit "$rc"
 fi
 
-# ── Scan mode (original behaviour) ────────────────────────────────────────────
+# ── Scan mode (direct fallback when q.sh/worker.sh are absent) ────────────────
 log "Beginning video normalization stage..."
-printf "${C_BLUE}[*] Scanning for pending videos... (normalize.sh v3.0.0)${C_RESET}\n"
+printf "${C_BLUE}[*] Scanning for pending videos... (normalize.sh v3.1.0)${C_RESET}\n"
 
 count_ok=0; count_fail=0; count_skip=0; count_bvc2=0; count_unsup=0
 
-for dir in "${INPUT_DIRS[@]}"; do
+declare -a _SCAN_ENTRIES=()
+if declare -F media_list_sources >/dev/null 2>&1; then
+    while IFS= read -r _entry; do [[ -n "$_entry" ]] && _SCAN_ENTRIES+=("$_entry"); done < <(media_list_sources)
+else
+    for dir in "${INPUT_DIRS[@]}"; do [[ -d "$dir" ]] && _SCAN_ENTRIES+=("${dir}"$'\t\tconsume\t-'); done
+fi
+
+for _entry in "${_SCAN_ENTRIES[@]}"; do
+    IFS=$'\t' read -r dir _group _policy _asset <<< "$_entry"
     [[ -d "$dir" ]] || continue
+    _eff_keep="$KEEP_ORIGINAL"
+    [[ "$_policy" == "keep" ]] && _eff_keep=1
     while IFS= read -r -d '' src <&3; do
         [[ -f "$src" ]] || continue            # may have been replaced/removed meanwhile
         # file still being written? wait until it is at least 5 s old
         age=$(( $(date +%s) - $(stat -c %Y "$src" 2>/dev/null || echo 0) ))
         (( age >= 0 && age < 5 )) && sleep $(( 5 - age ))
-        process_file "$src"
+        process_file "$src" "$_group" "$_eff_keep"
         case $? in
             0) (( ++count_ok ))    || true ;;
             1) (( ++count_fail ))  || true ;;

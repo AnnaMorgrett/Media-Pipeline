@@ -44,6 +44,7 @@ SCHEMA = {
     "WORKERS":           ("2",      "enum", "How many videos are processed at the same time (1-4). More = faster, uses more CPU and battery.", ("1", "2", "3", "4")),
     "YT_DLP_CHANNEL":    ("master", "enum", "yt-dlp update channel: master = newest canary (more regressions), nightly = recommended development snapshots, stable = monthly stable releases.", ("master", "nightly", "stable")),
     "FFMPEG_LOGLEVEL":   ("info",   "enum", "How much ffmpeg writes to the log.", ("quiet", "error", "warning", "info", "verbose")),
+    "OUTPUT_LAYOUT":     ("app",    "enum", "Normalized output layout: app = Movies/NormalizedVideo/<App>/, flat = Movies/NormalizedVideo/.", ("app", "flat")),
 }
 
 

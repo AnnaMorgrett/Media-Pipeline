@@ -4,7 +4,7 @@
 #  @brief       Non-video asset scanner, safe relocator, & MediaScanner synchronizer.
 #  @author      Anna Morgrett (https://github.com/AnnaMorgrett/Termux)
 #  @license     MIT
-#  @version     2.1.0
+#  @version     2.2.0
 # ═══════════════════════════════════════════════════════════════════════════════
 set -u
 
@@ -32,24 +32,25 @@ readonly INPUT_DIRS=(
     "$SD/Download/yt-dlp"
 )
 readonly ASSET_OUT="$SD/Pictures/TikTok_Assets"
-readonly LOG="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/media_processor_log.txt"
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly LOG="$SCRIPT_DIR/media_processor_log.txt"
+# shellcheck source=media_dirs.sh
+[[ -f "$SCRIPT_DIR/media_dirs.sh" ]] && source "$SCRIPT_DIR/media_dirs.sh"
 
 # ── Usage & Help ──────────────────────────────────────────────────────────────
 show_help() {
     cat << EOF
 Usage: move_assets.sh [OPTIONS]
 
-Scans TikTok and yt-dlp folders for non-video assets (photos, stickers, GIFs),
-relocates them safely to Pictures/TikTok_Assets without overwriting, and triggers
-Android's native MediaScanner.
+Scans configured source folders (from media_dirs.sh / data/folders.conf) for
+non-video assets (photos, stickers, GIFs), relocates them safely without
+overwriting, and triggers Android's native MediaScanner.
 
-Scanned Directories:
-  - $SD/DCIM/TikTok
-  - $SD/Pictures/TikTok
-  - $SD/Download/yt-dlp
-
-Target Directory:
-  - $ASSET_OUT
+Default Asset-Enabled Directories:
+  - $SD/DCIM/TikTok      -> $SD/Pictures/TikTok_Assets
+  - $SD/Pictures/TikTok  -> $SD/Pictures/TikTok_Assets
+  - $SD/Movies/TikTok    -> $SD/Pictures/TikTok_Assets
+  - $SD/Download/yt-dlp  -> $SD/Pictures/TikTok_Assets
 
 Supported Formats:
   Images:      JPG, JPEG, PNG, BMP, TIFF, TIF, HEIC, HEIF, SVG
@@ -119,23 +120,16 @@ get_unique_dest() {
     printf '%s' "$out"
 }
 
-# ── Execution ─────────────────────────────────────────────────────────────────
-mkdir -p "$ASSET_OUT" "$(dirname "$LOG")"
-log "Beginning non-video asset scan..."
-printf "${C_BLUE}[*] Scanning for non-video assets...${C_RESET}\n"
-
-moved_count=0
-
-for dir in "${INPUT_DIRS[@]}"; do
-    [[ -d "$dir" ]] || continue
+relocate_dir_assets() {
+    local dir="$1" dest_dir="$2" src filename dest
     while IFS= read -r -d '' src; do
         filename=$(basename "$src")
-        dest=$(get_unique_dest "$ASSET_OUT" "$filename")
+        dest=$(get_unique_dest "$dest_dir" "$filename")
 
         if mv -n "$src" "$dest" 2>/dev/null; then
             queue_scan "$dest"
-            log "MOVED: $filename -> $(basename "$dest")"
-            printf "  ${C_GREEN}[✓] Relocated:${C_RESET} %s -> %s\n" "$filename" "$(basename "$dest")"
+            log "MOVED: $filename -> $(basename "$dest_dir")/$(basename "$dest")"
+            printf "  ${C_GREEN}[✓] Relocated:${C_RESET} %s -> %s/%s\n" "$filename" "$(basename "$dest_dir")" "$(basename "$dest")"
             (( ++moved_count )) || true
         else
             log "ERROR: Failed moving $filename"
@@ -147,7 +141,28 @@ for dir in "${INPUT_DIRS[@]}"; do
               -o -iname '*.tiff' -o -iname '*.tif'  -o -iname '*.heic' \
               -o -iname '*.heif' -o -iname '*.svg'                     \
              \) -print0 2>/dev/null)
-done
+}
+
+# ── Execution ─────────────────────────────────────────────────────────────────
+mkdir -p "$ASSET_OUT" "$(dirname "$LOG")"
+log "Beginning non-video asset scan..."
+printf "${C_BLUE}[*] Scanning for non-video assets...${C_RESET}\n"
+
+moved_count=0
+
+if declare -F media_list_sources >/dev/null 2>&1; then
+    while IFS=$'\t' read -r dir _group _policy asset_sub; do
+        [[ -d "$dir" && "$asset_sub" != "-" ]] || continue
+        dest_dir="$SD/Pictures/$asset_sub"
+        mkdir -p "$dest_dir"
+        relocate_dir_assets "$dir" "$dest_dir"
+    done < <(media_list_sources)
+else
+    for dir in "${INPUT_DIRS[@]}"; do
+        [[ -d "$dir" ]] || continue
+        relocate_dir_assets "$dir" "$ASSET_OUT"
+    done
+fi
 
 log "Asset stage completed. Relocated count: $moved_count"
 printf "${C_GREEN}[✓] Assets relocated:${C_RESET} %d\n" "$moved_count"

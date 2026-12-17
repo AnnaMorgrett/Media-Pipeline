@@ -19,6 +19,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 QDIR = os.environ.get("QUEUE_DIR") or os.path.join(HERE, "data", "queue")
+KEPT_SEEN = os.path.join(QDIR, ".kept_seen")
 MAX_ATTEMPTS = int(os.environ.get("QUEUE_MAX_ATTEMPTS", "3"))
 KEEP_DONE_DAYS = int(os.environ.get("QUEUE_KEEP_DONE_DAYS", "14"))
 STATUSES = ("pending", "running", "done", "failed")
@@ -29,10 +30,38 @@ TRACKING = {
     "fbclid", "gclid", "share_app_id", "share_link_id", "_r", "_t", "checksum", "pp",
 }
 NAME_RE = re.compile(r"^(\d{8})\.(pending|running|done|failed)\.json$")
+SUBDIR_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def now():
     return time.time()
+
+
+def _sanitize_subdir(val):
+    if not val:
+        return ""
+    v = str(val).strip()
+    if v in (".", "..") or not SUBDIR_RE.fullmatch(v):
+        die("bad out-subdir (use letters, digits, ., _, - only)", 2)
+    return v
+
+
+def _load_kept_seen():
+    try:
+        with open(KEPT_SEEN, encoding="utf-8") as f:
+            return {line.rstrip("\r\n") for line in f if line.strip()}
+    except FileNotFoundError:
+        return set()
+
+
+def _record_kept_seen(key):
+    if not key or key in _load_kept_seen():
+        return
+    with open(KEPT_SEEN, "a", encoding="utf-8") as f:
+        f.write(key + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    _fsync_dir(QDIR)
 
 
 def _pid_alive(pid):
@@ -260,6 +289,7 @@ def die(msg, code):
 
 
 def cmd_add(a):
+    out_subdir = _sanitize_subdir(a.out_subdir)
     if a.url:
         v = a.url.strip()
         if not re.match(r"^https?://\S+$", v) or any(c in v for c in "\t\r\n"):
@@ -290,15 +320,21 @@ def cmd_add(a):
                 sys.exit(3)
             if j["status"] == "failed":
                 j.update(status="pending", attempts=0, error="", updated=now())
+                if out_subdir:
+                    j["out_subdir"] = out_subdir
                 write_job(j)
                 print("requeued failed job %d" % j["id"])
                 return
+        if typ == "file" and keep and not a.force and key in _load_kept_seen():
+            print("duplicate: kept file already normalized (use --force to repeat)")
+            sys.exit(3)
         job = dict(
             id=next_seq(),
             type=typ,
             value=v,
             key=key,
             keep_original=keep,
+            out_subdir=out_subdir,
             status="pending",
             attempts=0,
             error="",
@@ -323,13 +359,14 @@ def cmd_next(a):
                 j.update(status="running", attempts=j["attempts"] + 1, updated=now())
                 write_job(j)
                 print(
-                    "%d\t%s\t%d\t%s\t%s"
+                    "%d\t%s\t%d\t%s\t%s\t%s"
                     % (
                         j["id"],
                         j["type"],
                         1 if j["keep_original"] else 0,
                         j["value"],
                         "\x1f".join(j.get("args", [])),
+                        j.get("out_subdir", ""),
                     )
                 )
                 return
@@ -348,6 +385,8 @@ def cmd_done(a):
         j = _get(a.id)
         j.update(status="done", output=a.output or "", error="", updated=now())
         write_job(j)
+        if j.get("type") == "file" and j.get("keep_original") and j.get("key"):
+            _record_kept_seen(j["key"])
 
 
 def cmd_fail(a):
@@ -539,6 +578,7 @@ def main():
     g.add_argument("--file")
     x.add_argument("--force", action="store_true")
     x.add_argument("--consume", action="store_true", help="file jobs: delete the original after a verified output")
+    x.add_argument("--out-subdir", default="", help="subfolder under Movies/NormalizedVideo")
     x.add_argument("--arg", action="append", help="extra yt-dlp option (repeatable, URL jobs only)")
     x.set_defaults(f=cmd_add)
 

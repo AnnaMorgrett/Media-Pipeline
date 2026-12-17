@@ -2,7 +2,7 @@
 # ═══════════════════════════════════════════════════════════════════════════════
 #  @file        q.sh   (installed as the `q` command)
 #  @brief       Front end for the persistent job queue.
-#  @version     1.0.0
+#  @version     1.1.0
 # ═══════════════════════════════════════════════════════════════════════════════
 set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,12 +10,15 @@ QUEUE_DIR="${QUEUE_DIR:-$SCRIPT_DIR/data/queue}"; export QUEUE_DIR
 PY="${PYTHON:-python3}"
 LOG="$SCRIPT_DIR/media_processor_log.txt"
 if [[ -d "/data/data/com.termux" || -n "${TERMUX_VERSION:-}" ]]; then SD="${MEDIA_DIR:-/storage/emulated/0}"; else SD="${MEDIA_DIR:-$HOME/TermuxMedia}"; fi
+# shellcheck source=media_dirs.sh
+[[ -f "$SCRIPT_DIR/media_dirs.sh" ]] && source "$SCRIPT_DIR/media_dirs.sh"
 qctl() { "$PY" "$SCRIPT_DIR/qctl.py" "$@"; }
 
 usage() { cat <<'U'
 q add [--consume] <url|file>...  queue links or local video files, process in background
 q dl [--wait] <url> [yt-dlp opts] queue a link; background by default (--wait blocks)
-q scan                  queue videos found in the TikTok / yt-dlp folders
+q scan                  queue videos found in configured folders (media_dirs.sh)
+q folders               show active source folders, policy, and video counts
 q fennec [N]            list recent media links from Fennec history (default 15)
 q fennec add [IDX|all]  queue listed Fennec links (e.g. 1, 1 3, all; default 1)
 q run                   run the worker now (foreground)
@@ -63,13 +66,28 @@ add_one() {
 }
 
 scan_folders() {
-    local dir f age queued=0 dup=0 out
-    for dir in "$SD/DCIM/TikTok" "$SD/Pictures/TikTok" "$SD/Download/yt-dlp"; do
+    local dir f age group policy _asset_sub queued=0 dup=0 out
+    local -a add_opts=()
+    local -a src_lines=()
+
+    if declare -F media_list_sources >/dev/null 2>&1; then
+        while IFS= read -r out; do [[ -n "$out" ]] && src_lines+=("$out"); done < <(media_list_sources)
+    else
+        for dir in "$SD/DCIM/TikTok" "$SD/Pictures/TikTok" "$SD/Download/yt-dlp"; do
+            [[ -d "$dir" ]] && src_lines+=("${dir}"$'\t\tconsume\t-')
+        done
+    fi
+
+    for out in "${src_lines[@]}"; do
+        IFS=$'\t' read -r dir group policy _asset_sub <<< "$out"
         [[ -d "$dir" ]] || continue
+        add_opts=()
+        [[ -n "$group" ]] && add_opts+=(--out-subdir "$group")
+        [[ "$policy" == "consume" ]] && add_opts+=(--consume)
         while IFS= read -r -d '' f <&3; do
             age=$(( $(date +%s) - $(stat -c %Y "$f" 2>/dev/null || echo 0) ))
             (( age >= 0 && age < 5 )) && sleep $(( 5 - age ))      # still being written
-            out=$(qctl add --file "$f" --consume 2>&1); case $? in
+            out=$(qctl add --file "$f" "${add_opts[@]}" 2>&1); case $? in
                 0) (( ++queued )) ;;
                 3) (( ++dup )) ;;
                 *) echo "[!] Could not queue files: $out" >&2; echo "    Nothing was changed or deleted. Run: q selftest" >&2; return 1 ;;   # stop: same error for every file
@@ -79,6 +97,19 @@ scan_folders() {
                    ! -regex '.*\.f[0-9]+\.[A-Za-z0-9]+$' -print0 2>/dev/null)
     done
     echo "folder scan: queued=$queued already_queued=$dup"
+}
+
+folders_cmd() {
+    if ! declare -F media_list_sources >/dev/null 2>&1; then
+        echo "media_dirs.sh not found" >&2; return 1
+    fi
+    local dir group policy asset_sub n
+    while IFS=$'\t' read -r dir group policy asset_sub; do
+        n=$(find "$dir" -maxdepth 1 -type f \( -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.webm' \
+            -o -iname '*.mov' -o -iname '*.avi' -o -iname '*.3gp' -o -iname '*.ts' -o -iname '*.flv' -o -iname '*.m4v' \) \
+            ! -regex '.*\.f[0-9]+\.[A-Za-z0-9]+$' -print0 2>/dev/null | tr -cd '\0' | wc -c | tr -d ' ')
+        printf '%-10s  %-7s  assets=%-14s  videos=%-4s  %s\n' "$group" "$policy" "$asset_sub" "$n" "$dir"
+    done < <(media_list_sources)
 }
 
 ui_pidfile() { echo "$(dirname "$QUEUE_DIR")/webui.pid"; }
@@ -321,16 +352,17 @@ case "$cmd" in
             *) echo "Usage: q update [--force]" >&2; exit 2 ;;
         esac
         bash "$SCRIPT_DIR/update_yt_dlp.sh" ;;
-    scan)  scan_folders ;;
-    fennec) fennec_cmd "$@" ;;
-    run)   exec bash "$SCRIPT_DIR/worker.sh" ;;
-    bg)    start_bg ;;
-    stop)  if worker_running; then mkdir -p "$QUEUE_DIR"; : > "$QUEUE_DIR/.stop"; echo "stop requested (after the current job)"; else echo "no worker running"; fi ;;
-    list)  qctl list ${1:+--status "$1"} ;;
+    scan)    scan_folders ;;
+    folders) folders_cmd ;;
+    fennec)  fennec_cmd "$@" ;;
+    run)     exec bash "$SCRIPT_DIR/worker.sh" ;;
+    bg)      start_bg ;;
+    stop)    if worker_running; then mkdir -p "$QUEUE_DIR"; : > "$QUEUE_DIR/.stop"; echo "stop requested (after the current job)"; else echo "no worker running"; fi ;;
+    list)    qctl list ${1:+--status "$1"} ;;
     stats|status) echo "$(qctl stats)  worker=$(worker_running && echo running || echo idle)" ;;
-    retry) if [[ "${1:-all}" == "all" ]]; then qctl retry --all; else qctl retry "$1"; fi; [[ $? == 0 ]] && { [[ "${Q_NO_BG:-}" == "1" ]] || start_bg; } ;;
-    remove) [[ $# -ge 1 ]] || { usage >&2; exit 2; }; qctl remove "$1" ;;
-    clear) case "${1:-done}" in all) qctl clear done failed ;; done|failed) qctl clear "$1" ;; *) usage >&2; exit 2 ;; esac ;;
+    retry)   if [[ "${1:-all}" == "all" ]]; then qctl retry --all; else qctl retry "$1"; fi; [[ $? == 0 ]] && { [[ "${Q_NO_BG:-}" == "1" ]] || start_bg; } ;;
+    remove)  [[ $# -ge 1 ]] || { usage >&2; exit 2; }; qctl remove "$1" ;;
+    clear)   case "${1:-done}" in all) qctl clear done failed ;; done|failed) qctl clear "$1" ;; *) usage >&2; exit 2 ;; esac ;;
     logs)
         if [[ "${1:-}" == "--errors" || "${1:-}" == "-e" ]]; then
             shift
@@ -339,7 +371,7 @@ case "$cmd" in
             tail -n "${1:-30}" "$LOG" 2>/dev/null
         fi
         ;;
-    ui)    ui_cmd "$@" ;;
+    ui)       ui_cmd "$@" ;;
     selftest) qctl selftest ;;
     percent)
         "$PY" - "$SCRIPT_DIR" "${1:-}" <<'PYEOF'
